@@ -5,7 +5,7 @@
   const A = L.AREAS;
 
   // ---------- Configuración ----------
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
   const CLIENT_ID = '544346515042-fhpftgvl1eoq07kq46h2hj0nevehoral.apps.googleusercontent.com';
   const REDIRECT_URI = 'https://adri-tech7.github.io/agenda-docente/';
   const SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/documents.readonly';

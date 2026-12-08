@@ -7,7 +7,7 @@
   const AREAS = {
     MAT:  { key: 'MAT',  name: 'Matemáticas',  short: 'Mates',  tint: '#EAF0FE', ink: '#1E40AF', dot: '#2563EB' },
     LCL:  { key: 'LCL',  name: 'Lengua',       short: 'Lengua', tint: '#FFF1E8', ink: '#9A3412', dot: '#EA580C' },
-    CONO: { key: 'CONO', name: 'C. del Medio', short: 'Medio',  tint: '#EAF7EE', ink: '#166534', dot: '#16A34A' }
+    CONO: { key: 'CONO', name: 'Cono', short: 'Cono',  tint: '#EAF7EE', ink: '#166534', dot: '#16A34A' }
   };
   const AREA_ORDER = ['MAT', 'LCL', 'CONO'];
 
@@ -313,7 +313,12 @@
       const hm = raw.text.match(HEADER_RE);
       const area = hm ? labelToArea(hm[1]) : null;
       if (hm && area) {
-        cur = { area, headerRest: (hm[2] || '').trim().replace(/^[*\s]+|[*\s]+$/g, ''), items: [], adapt: null, inAdapt: false };
+        const rest = (hm[2] || '').replace(/^[\s*\-–—•·]+|[\s*]+$/g, '');
+        cur = { area, headerRest: '', items: [], adapt: null, inAdapt: false };
+        if (rest) {
+          if (rest.length <= 30 && !/:/.test(rest)) cur.headerRest = rest;
+          else { const it = stripDash(cutItem(raw, raw.text.length - (hm[2] || '').length)); if (it.text.trim()) cur.items.push(it); }
+        }
         blocks.push(cur); return;
       }
       const am = raw.text.match(ADAPT_RE);
@@ -341,7 +346,7 @@
     return t ? t.charAt(0).toUpperCase() + t.slice(1) : '';
   }
   function blockToContent(block) {
-    const title = block.headerRest || titleFrom(block.items[0]) || AREAS[block.area].name;
+    const title = block.headerRest || titleFrom(block.items[0]) || 'Sin detalles en el documento';
     const tasks = block.items.map(it => makeTask(it.segs));
     const links = itemLinks(block.items);
     const adapt = block.adapt && block.adapt.items.length ? { items: block.adapt.items.map(i => ({ segs: i.segs })), links: itemLinks(block.adapt.items) } : null;
@@ -454,7 +459,13 @@
       const date = addDays(monday, d - 1);
       const keep = (s.notes[date] || []).filter(n => n.source !== 'doc');
       const day = parsed.days[d];
-      const docNotes = day ? joinLabelLinks(day.loose.concat(day.extras)).map(it => ({ id: uid('n'), segs: stripDash(it).segs, source: 'doc' })) : [];
+      const seenUrls = new Set();
+      const docNotes = day ? joinLabelLinks(day.loose.concat(day.extras)).filter(it => {
+        const urls = it.segs.filter(x => x.url).map(x => x.url);
+        const dup = isLinkOnly(it) && urls.every(u => seenUrls.has(u));
+        urls.forEach(u => seenUrls.add(u));
+        return !dup;
+      }).map(it => ({ id: uid('n'), segs: stripDash(it).segs, source: 'doc' })) : [];
       if (docNotes.length || keep.length) s.notes[date] = docNotes.concat(keep); else delete s.notes[date];
     }
 
