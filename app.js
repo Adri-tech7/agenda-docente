@@ -5,7 +5,7 @@
   const A = L.AREAS;
 
   // ---------- Configuración ----------
-  const VERSION = '2.0.0';
+  const VERSION = '3.1.1';
   const CLIENT_ID = '544346515042-fhpftgvl1eoq07kq46h2hj0nevehoral.apps.googleusercontent.com';
   const REDIRECT_URI = 'https://adri-tech7.github.io/agenda-docente/';
   const SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/documents.readonly';
@@ -15,13 +15,15 @@
   // ---------- Estado ----------
   let data = loadData();               // se sincroniza con Drive
   let local = loadLocal();             // solo en este dispositivo (familias, ajustes de conexión)
-  const ui = { view: 'hoy', date: defaultDate(), expanded: null, weekMonday: null, imp: null, syncing: false, modal: null, pim: null };
+  const ui = { view: 'hoy', date: defaultDate(), expanded: null, weekMonday: null, imp: null, syncing: false, modal: null, pim: null, month: null, reuCat: null, reuOpen: null, focusAfter: null };
+  const ET = L.EVENT_TYPES;
+  function et(t) { return ET[t] || ET.otro; }
 
   function loadData() {
     try { const d = JSON.parse(localStorage.getItem(KEY_DATA)); if (d && d.schema) return upgrade(d); } catch (e) { /* vacío */ }
-    return L.emptyState();
+    return upgrade(L.emptyState());
   }
-  function upgrade(d) { const e = L.emptyState(); Object.keys(e).forEach(k => { if (d[k] === undefined) d[k] = e[k]; }); return d; }
+  function upgrade(d) { return L.upgradeState(d); }
   function loadLocal() {
     try { const l = JSON.parse(localStorage.getItem(KEY_LOCAL)); if (l) return Object.assign({ familia: [] }, l); } catch (e) { /* vacío */ }
     return { familia: [], driveFileId: null, lastSyncedAt: 0, lastSync: 0, connected: false };
@@ -225,17 +227,21 @@
     try {
       const ae = document.activeElement;
       if (ae && r.contains(ae) && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) ae.blur();
-      const html = ui.view === 'hoy' ? viewHoy() : ui.view === 'semana' ? viewSemana() : ui.view === 'areas' ? viewAreas() : viewMas();
-      r.innerHTML = html;
+      const v = ui.view;
+      const html = v === 'hoy' ? viewHoy() : v === 'semana' ? viewSemana() : v === 'areas' ? viewAreas() : v === 'mes' ? viewMes() : v === 'reuniones' ? viewReuniones() : v === 'recordatorios' ? viewRecordatorios() : viewMas();
+      r.innerHTML = topNav() + html;
+      if (ui.focusAfter) { const f = document.getElementById(ui.focusAfter); ui.focusAfter = null; if (f) f.focus(); }
       renderSyncChip();
       renderPim();
     } finally { rendering = false; }
     if (renderAgain) { renderAgain = false; render(); }
   }
 
-  function navTabs() {
-    const t = (v, label) => '<button data-action="nav" data-view="' + v + '"' + (ui.view === v ? ' aria-current="page"' : '') + '>' + label + '</button>';
-    return '<nav class="tabs" aria-label="Secciones">' + t('hoy', 'Hoy') + t('semana', 'Semana') + t('areas', 'Áreas') + t('mas', 'Más') + '</nav>';
+  const NAV = [['hoy', 'Hoy'], ['semana', 'Semana'], ['mes', 'Mes'], ['areas', 'Áreas'], ['reuniones', 'Reuniones'], ['recordatorios', 'Recordatorios'], ['mas', 'Más']];
+  function topNav() {
+    return '<header class="appbar"><div class="appbar-in"><nav class="tabs main-tabs" aria-label="Secciones">' +
+      NAV.map(([v, label]) => '<button data-action="nav" data-view="' + v + '"' + (ui.view === v ? ' aria-current="page"' : '') + '>' + label + '</button>').join('') +
+      '</nav>' + syncChipHtml() + '</div></header>';
   }
   function syncChipHtml() {
     let cls = '', txt = '';
@@ -280,9 +286,11 @@
       '<button class="btn icon" data-action="day-next" aria-label="Día siguiente">›</button>' +
       '<button class="btn" data-action="note-add" data-date="' + date + '">Nota rápida</button>' +
       (pimTarget ? '<button class="btn primary" data-action="pim-open" data-sid="' + pimTarget + '">Proyectar en la PIM</button>' : '') +
-      '</div></header>' + '<div class="only-narrow">' + navTabs() + '</div>';
+      '</div></header>';
 
-    main += bannersHtml(date);
+    main += bannersHtml(date) + excursionBanners(date, date);
+    const sp = lectivo ? L.specialsOn(data, date) : [];
+    if (sp.length) main += '<div class="special-band">' + sp.map(x => specialChip(x, true)).join('') + '</div>';
 
     if (!Object.keys(data.sessions).length && !Object.keys(data.weeks).length) {
       main += '<section class="card"><h2>Bienvenido a tu agenda</h2><p class="small muted" style="margin:0">Tu horario ya está puesto. Para llenarla, conecta tu cuenta de Google y carga el documento de la semana desde <b>Más › Semana nueva</b>. También puedes añadir sesiones a mano tocando cualquier hora.</p><div class="row"><button class="btn primary" data-action="go-import">Cargar la semana</button>' + (getToken() ? '' : '<button class="btn" data-action="g-connect">Conectar con Google</button>') + '</div></section>';
@@ -318,7 +326,7 @@
       main += '</div>';
     }
 
-    const side = '<div class="only-wide">' + navTabs() + '</div><div>' + syncChipHtml() + '</div>' + calendarCard(date) + notesCard(date) + tareasCard() + comingCard(date);
+    const side = importantCard() + calendarCard(date) + notesCard(date) + comingCard(date);
     return '<div class="layout"><main class="main">' + main + '</main><aside class="side">' + side + '</aside></div>';
   }
 
@@ -379,16 +387,29 @@
   }
 
   function eventsFor(date) {
-    const shared = data.eventos.filter(e => e.date === date).map(e => Object.assign({ shared: true }, e));
+    const shared = data.eventos.filter(e => e.date === date);
     const fam = (local.familia || []).filter(e => e.date === date);
     return shared.concat(fam).sort((a, b) => (a.time || '99').localeCompare(b.time || '99'));
   }
-  const TYPES = { ciclo: 'Reunión de ciclo', nivel: 'Reunión de nivel', proyecto: 'Reunión de proyecto', claustro: 'Claustro', familia: 'Familia', otro: 'Otro' };
+  function specialChip(x, big) {
+    const t = et(x.type);
+    return '<button class="schip' + (big ? ' big' : '') + '" style="background:' + t.tint + ';color:' + t.ink + '" data-action="' + (x.kind === 'event' ? 'evento-edit' : 'open-session') + '" data-id="' + x.id + '"><span aria-hidden="true">' + t.icon + '</span> ' + esc((x.time ? x.time.replace(/^0/, '') + ' · ' : '') + x.title) + '</button>';
+  }
+  function excursionBanners(from, to) {
+    return L.excursionConflicts(data).filter(c => c.event.date >= from && c.event.date <= to).map(c => {
+      const areas = [...new Set(c.sessions.map(x => A[x.area].short))].join(', ');
+      return '<div class="banner exc"><span class="grow">🚌 <b>' + esc(c.event.title || 'Excursión') + '</b> el ' + esc(L.formatLong(c.event.date)) + (c.event.time && c.event.endTime ? ' (' + esc(c.event.time + '–' + c.event.endTime) + ')' : '') +
+        ': tienes ' + c.sessions.length + (c.sessions.length === 1 ? ' sesión planificada' : ' sesiones planificadas') + ' a esa hora (' + esc(areas) + '). ¿Las desplazo?</span>' +
+        '<button class="btn small primary" data-action="exc-move" data-id="' + c.event.id + '">Correr esas sesiones</button><button class="btn small" data-action="exc-keep" data-id="' + c.event.id + '">Dejarlas como están</button></div>';
+    }).join('');
+  }
   function eventHtml(e, withDate) {
-    return '<div class="event"><b>' + esc(e.time || '—') + '</b><div class="grow"><div class="event-title">' + esc(e.title || TYPES[e.type] || 'Evento') + (e.type === 'familia' ? ' <span class="lock">solo en este dispositivo</span>' : '') + '</div>' +
-      '<div class="small muted">' + esc([withDate ? L.formatShort(e.date) : '', e.type && e.type !== 'otro' && e.title ? TYPES[e.type] : '', e.place].filter(Boolean).join(' · ')) + '</div>' +
-      (e.notes ? '<div class="note">' + esc(e.notes) + '</div>' : '') + '</div>' +
-      '<button class="btn small ghost" data-action="evento-edit" data-id="' + e.id + '" aria-label="Editar evento">Editar</button></div>';
+    const t = et(e.type);
+    const notes = e.notes ? (e.notes.length > 140 ? e.notes.slice(0, 138) + '…' : e.notes) : '';
+    return '<div class="event"><span class="ev-ico" aria-hidden="true">' + t.icon + '</span><b>' + esc(e.time ? e.time.replace(/^0/, '') : '—') + '</b><div class="grow"><div class="event-title">' + esc(e.title || t.label) + (t.private ? ' <span class="lock">solo en este dispositivo</span>' : '') + '</div>' +
+      '<div class="small muted">' + esc([withDate ? L.formatShort(e.date) : '', e.title && e.title !== t.label ? t.label : '', e.place].filter(Boolean).join(' · ')) + '</div>' +
+      (notes ? '<div class="note">' + esc(notes) + '</div>' : '') + '</div>' +
+      '<button class="btn small ghost" data-action="evento-edit" data-id="' + e.id + '">Abrir</button></div>';
   }
   function calendarCard(date) {
     const ev = eventsFor(date);
@@ -402,17 +423,18 @@
       notes.map(n => '<div class="row" style="align-items:flex-start;flex-wrap:nowrap"><div class="note grow">' + (n.source === 'doc' ? '<span class="src">Documento</span>' : '') + segsHtml(n.segs) + '</div>' +
         (n.source !== 'doc' ? '<button class="btn small ghost" data-action="note-del" data-date="' + date + '" data-id="' + n.id + '" aria-label="Borrar nota">✕</button>' : '') + '</div>').join('') + '</section>';
   }
-  function tareasCard() {
-    const list = data.tareas.filter(t => !t.done || (Date.now() - (t.doneAt || 0)) < 12 * 3600 * 1000);
-    return '<section class="card"><div class="card-head"><h2>Tareas pendientes</h2><button class="btn small" data-action="tarea-add">+ Tarea</button></div>' +
-      (list.length ? list.map(t => '<div class="row" style="flex-wrap:nowrap"><label class="task grow' + (t.done ? ' done' : '') + '"><input type="checkbox" data-change="tarea" data-id="' + t.id + '"' + (t.done ? ' checked' : '') + '><span class="task-text">' + esc(t.text) +
-        (t.area && A[t.area] ? ' <span class="chip" style="' + areaStyle(t.area) + '">' + A[t.area].short + '</span>' : '') + '</span></label><button class="btn small ghost" data-action="tarea-del" data-id="' + t.id + '" aria-label="Borrar tarea">✕</button></div>').join('') : '<div class="empty">No tienes tareas pendientes.</div>') + '</section>';
+  function importantCard() {
+    const l = data.listas.find(x => x.id === 'importante');
+    const items = l.items.filter(i => !i.done || (Date.now() - (i.doneAt || 0)) < 12 * 3600 * 1000);
+    return '<section class="card rec-importante"><div class="card-head"><h2>⭐ Importante</h2><button class="btn small ghost" data-action="nav" data-view="recordatorios">Ver todo</button></div>' +
+      (items.length ? items.map(i => recItemHtml(l, i)).join('') : '<div class="empty">Nada por ahora.</div>') +
+      '<div class="row" style="flex-wrap:nowrap"><input class="rec-input" id="rec-in-importante" placeholder="Añadir algo importante…" data-enter="rec-add" data-list="importante" aria-label="Nuevo recordatorio importante"><button class="btn small" data-action="rec-add" data-list="importante">Añadir</button></div></section>';
   }
   function comingCard(date) {
     const end = L.addDays(date, 14);
     const all = data.eventos.concat(local.familia || []).filter(e => e.date > date && e.date <= end).sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || ''))).slice(0, 6);
     if (!all.length) return '';
-    return '<section class="card"><h2>Lo que viene</h2>' + all.map(e => '<div class="small"><b>' + esc(L.formatShort(e.date) + (e.time ? ' · ' + e.time : '')) + '</b> ' + esc(e.title || TYPES[e.type]) + '</div>').join('') + '</section>';
+    return '<section class="card"><h2>Lo que viene</h2>' + all.map(e => '<div class="small"><span aria-hidden="true">' + et(e.type).icon + '</span> <b>' + esc(L.formatShort(e.date) + (e.time ? ' · ' + e.time.replace(/^0/, '') : '')) + '</b> ' + esc(e.title || et(e.type).label) + '</div>').join('') + '</section>';
   }
 
   // ----- Semana -----
@@ -421,7 +443,7 @@
     const wk = data.weeks[monday];
     const today = L.todayISO();
     let h = '<div class="layout"><div class="full"><header class="topbar"><div><div class="eyebrow">Semana</div><h1 class="h1">' + esc(L.formatWeek(monday)) + '</h1></div>' +
-      '<div class="row">' + syncChipHtml() + navTabs() + '</div></header>';
+      '</header>';
     h += '<div class="row"><button class="btn icon" data-action="week-prev" aria-label="Semana anterior">‹</button><button class="btn" data-action="week-this">Esta semana</button><button class="btn icon" data-action="week-next" aria-label="Semana siguiente">›</button><span class="grow"></span>' +
       (wk && wk.docId ? '<button class="btn" data-action="week-refresh" data-monday="' + monday + '">Actualizar desde el documento</button>' : '') +
       '<button class="btn primary" data-action="go-import">Cargar semana nueva</button></div>';
@@ -430,12 +452,19 @@
       h += '<div class="small muted">' + (wk.docUrl ? 'Del documento <a href="' + esc(wk.docUrl) + '" target="_blank" rel="noopener">' + esc(wk.title || wk.weekLabel || 'de la semana') + '</a> · ' : '') + 'cargado ' + new Date(wk.importedAt).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + '</div>';
       if (wk.recursos && wk.recursos.length) h += '<div class="row"><span class="label">Recursos de la semana</span>' + wk.recursos.map(r => '<a class="btn small" href="' + esc(r.url) + '" target="_blank" rel="noopener">' + esc(r.text) + ' ↗</a>').join('') + '</div>';
     }
-    h += bannersHtml(null);
+    h += bannersHtml(null) + excursionBanners(monday, L.addDays(monday, 4));
     h += '<div class="week-wrap"><div class="week"><div></div>';
+    const specials = [];
     for (let k = 0; k < 5; k++) {
       const d = L.addDays(monday, k);
       const off = !L.isLectivo(data, d);
-      h += '<div class="hd' + (d === today ? ' today' : '') + (off ? ' off' : '') + '">' + esc(L.DAY_NAMES[k + 1].charAt(0).toUpperCase() + L.DAY_NAMES[k + 1].slice(1)) + ' <span style="font-weight:400">' + L.parseISO(d).getDate() + '</span>' + (off ? ' · no lectivo' : '') + '</div>';
+      const sp = off ? [] : L.specialsOn(data, d); specials.push(sp);
+      const info = off && data.noLectivoInfo && data.noLectivoInfo[d];
+      h += '<div class="hd' + (d === today ? ' today' : '') + (off ? ' off' : '') + (sp.length ? ' special' : '') + '">' + esc(L.DAY_NAMES[k + 1].charAt(0).toUpperCase() + L.DAY_NAMES[k + 1].slice(1)) + ' <span style="font-weight:400">' + L.parseISO(d).getDate() + '</span>' + (off ? ' · ' + esc(info ? (info.motivo || L.NOLECTIVO_TIPOS[info.tipo] || 'no lectivo') : 'no lectivo') : '') + '</div>';
+    }
+    if (specials.some(x => x.length)) {
+      h += '<div class="tm" style="padding-top:6px">★</div>';
+      specials.forEach(sp => { h += '<div class="band">' + sp.map(x => specialChip(x, false)).join('') + '</div>'; });
     }
     data.horario.slots.forEach((sl, i) => {
       h += '<div class="tm">' + slotTime(i) + '</div>';
@@ -463,7 +492,7 @@
     const monday = ui.weekMonday || L.mondayOf(ui.date), friday = L.addDays(monday, 4);
     const info = (data.areaInfo && data.areaInfo[monday]) || {};
     let h = '<div class="layout"><div class="full"><header class="topbar"><div><div class="eyebrow">Por áreas</div><h1 class="h1">' + esc(L.formatWeek(monday)) + '</h1></div>' +
-      '<div class="row">' + syncChipHtml() + navTabs() + '</div></header>';
+      '</header>';
     h += '<div class="row"><button class="btn icon" data-action="week-prev" aria-label="Semana anterior">‹</button><button class="btn" data-action="week-this">Esta semana</button><button class="btn icon" data-action="week-next" aria-label="Semana siguiente">›</button></div>';
     h += '<div class="areas-grid">';
     L.AREA_ORDER.forEach(ak => {
@@ -493,9 +522,143 @@
     return h + '</div></div></div>';
   }
 
+  // ----- Mes -----
+  const MONTHS_CAP = L.MONTHS.map(m => m.charAt(0).toUpperCase() + m.slice(1));
+  function viewMes() {
+    const first = ui.month || (L.todayISO().slice(0, 8) + '01');
+    const d0 = L.parseISO(first);
+    const lastDay = L.toISO(new Date(d0.getFullYear(), d0.getMonth() + 1, 0));
+    const start = L.mondayOf(first), end = L.addDays(L.mondayOf(lastDay), 6);
+    const today = L.todayISO();
+    let h = '<div class="layout"><div class="full"><header class="topbar"><div><div class="eyebrow">Calendario del cole</div><h1 class="h1">' + MONTHS_CAP[d0.getMonth()] + ' ' + d0.getFullYear() + '</h1></div></header>';
+    h += '<div class="row"><button class="btn icon" data-action="mes-prev" aria-label="Mes anterior">‹</button><button class="btn" data-action="mes-this">Este mes</button><button class="btn icon" data-action="mes-next" aria-label="Mes siguiente">›</button><span class="grow"></span>' +
+      '<button class="btn primary" data-action="evento-add" data-date="' + (today.slice(0, 7) === first.slice(0, 7) ? today : first) + '" data-type="evento">+ Añadir</button></div>';
+    h += '<div class="legend">' + L.SPECIAL_TYPES.map(t => '<span class="schip" style="background:' + et(t).tint + ';color:' + et(t).ink + '">' + et(t).icon + ' ' + et(t).short + '</span>').join('') + '<span class="schip nolect">No lectivo</span></div>';
+    h += '<div class="week-wrap"><div class="month">' + ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'].map((n, i) => '<div class="mh' + (i > 4 ? ' we' : '') + '">' + n + '</div>').join('');
+    for (let d = start; d <= end; d = L.addDays(d, 1)) {
+      const wd = L.weekday(d), inMonth = d.slice(0, 7) === first.slice(0, 7);
+      const off = wd <= 5 && !L.isLectivo(data, d);
+      const info = off && data.noLectivoInfo ? data.noLectivoInfo[d] : null;
+      const sp = L.specialsOn(data, d);
+      const cls = 'mday' + (wd > 5 ? ' we' : '') + (inMonth ? '' : ' out') + (off ? ' off' : '') + (d === today ? ' today' : '');
+      h += '<button class="' + cls + '" data-action="mes-day" data-date="' + d + '"><span class="mnum">' + L.parseISO(d).getDate() + '</span>' +
+        (off ? '<span class="moff">' + esc(info ? (info.motivo || L.NOLECTIVO_TIPOS[info.tipo]) : 'No lectivo') + '</span>' : '') +
+        sp.slice(0, 4).map(x => '<span class="mchip" style="background:' + et(x.type).tint + ';color:' + et(x.type).ink + '">' + et(x.type).icon + ' ' + esc(x.title) + '</span>').join('') +
+        (sp.length > 4 ? '<span class="small muted">+' + (sp.length - 4) + ' más</span>' : '') + '</button>';
+    }
+    return h + '</div></div></div></div>';
+  }
+  function mesDayModal(date) {
+    ui.modal = { type: 'mesday', date };
+    const sp = L.specialsOn(data, date);
+    const info = !L.isLectivo(data, date) && L.weekday(date) <= 5 ? (data.noLectivoInfo || {})[date] || { tipo: 'otro' } : null;
+    let h = '<h2>' + esc(L.formatLong(date).replace(/^./, c => c.toUpperCase())) + '</h2>';
+    if (info) h += '<div class="banner"><span class="grow"><b>' + esc(L.NOLECTIVO_TIPOS[info.tipo] || 'No lectivo') + '</b>' + (info.motivo ? ' · ' + esc(info.motivo) : '') + '</span></div>';
+    h += sp.length ? sp.map(x => '<div class="row">' + specialChip(x, true) + '</div>').join('') : '<div class="empty">Nada especial este día.</div>';
+    h += '<div class="modal-foot"><button class="btn" data-action="go-day" data-date="' + date + '">Ver Mi día</button><div class="row"><button class="btn" data-action="modal-close">Cerrar</button><button class="btn primary" data-action="evento-add" data-date="' + date + '" data-type="evento">+ Añadir aquí</button></div></div>';
+    openModal(h);
+  }
+
+  // ----- Reuniones -----
+  function meetingsOf(type) {
+    const src = type === 'familia' ? (local.familia || []) : data.eventos;
+    return src.filter(e => e.type === type).sort((a, b) => (b.date + (b.time || '')).localeCompare(a.date + (a.time || '')));
+  }
+  function viewReuniones() {
+    if (ui.reuOpen) { const e = findEvent(ui.reuOpen); if (e) return meetingDetail(e); ui.reuOpen = null; }
+    if (ui.reuCat) return meetingMosaic(ui.reuCat);
+    let h = '<div class="layout"><div class="full"><header class="topbar"><div><div class="eyebrow">Reuniones</div><h1 class="h1">¿Qué reunión buscas?</h1></div></header><div class="reu-grid">';
+    L.REUNION_TYPES.forEach(t => {
+      const m = meetingsOf(t), info = et(t);
+      h += '<button class="reu-cat" style="background:' + info.tint + ';color:' + info.ink + '" data-action="reu-cat" data-type="' + t + '"><span class="reu-emoji" aria-hidden="true">' + info.emoji + '</span>' +
+        (info.badge ? '<span class="reu-badge" style="border-color:' + info.ink + '">' + info.badge + '</span>' : '') +
+        '<span class="reu-name">' + esc(info.label.replace('Reunión de ', 'Reuniones de ').replace('Reunión con familia', 'Reuniones con familias').replace(/^Claustro$/, 'Claustros')) + '</span>' +
+        '<span class="reu-count">' + (m.length ? m.length + (m.length === 1 ? ' reunión' : ' reuniones') + ' · última el ' + esc(L.formatShort(m[0].date)) : 'Todavía ninguna') + '</span>' +
+        (info.private ? '<span class="lock" style="align-self:center">solo en este dispositivo</span>' : '') + '</button>';
+    });
+    return h + '</div></div></div>';
+  }
+  function meetingMosaic(t) {
+    const info = et(t), list = meetingsOf(t);
+    let h = '<div class="layout"><div class="full"><header class="topbar"><div><button class="btn small ghost" style="padding:0" data-action="reu-back">‹ Reuniones</button><h1 class="h1"><span aria-hidden="true">' + info.emoji + '</span> ' + esc(info.label.replace('Reunión de ', 'Reuniones de ').replace('Reunión con familia', 'Reuniones con familias').replace(/^Claustro$/, 'Claustros')) + '</h1>' +
+      (info.badge ? '<span class="reu-badge" style="border-color:' + info.ink + ';color:' + info.ink + '">' + info.badge + '</span>' : '') + '</div></header>';
+    if (info.private) h += '<div class="banner"><span class="grow">Estas reuniones se guardan <b>solo en este dispositivo</b>. No se suben a Drive. No pongas datos que no necesites.</span></div>';
+    h += '<div class="mosaic"><button class="tile-new" style="border-color:' + info.ink + ';color:' + info.ink + '" data-action="reu-new" data-type="' + t + '"><span>+</span>Nueva reunión</button>';
+    list.forEach(e => {
+      const d = L.parseISO(e.date);
+      const snippet = (e.notes || '').trim();
+      h += '<button class="tile" data-action="reu-open" data-id="' + e.id + '"><div class="tile-date" style="background:' + info.tint + ';color:' + info.ink + '"><b>' + d.getDate() + '</b><span>' + L.MONTHS[d.getMonth()].slice(0, 3) + ' ' + d.getFullYear() + '</span><span>' + L.DAY_NAMES[L.weekday(e.date)] + (e.time ? ' · ' + e.time.replace(/^0/, '') : '') + '</span></div>' +
+        '<div class="tile-body"><b>' + esc(e.title || info.label) + '</b>' + (e.place ? '<span class="small muted">' + esc(e.place) + '</span>' : '') +
+        '<span class="tile-notes">' + (snippet ? esc(snippet.slice(0, 220)) : '<i class="muted">Sin notas todavía</i>') + '</span></div></button>';
+    });
+    if (!list.length) h += '<div class="empty" style="align-self:center">Pulsa «+» para añadir la primera.</div>';
+    return h + '</div></div></div>';
+  }
+  function meetingDetail(e) {
+    const info = et(e.type);
+    let h = '<div class="layout"><div class="full" style="max-width:900px;margin:0 auto"><header class="topbar"><div><button class="btn small ghost" style="padding:0" data-action="reu-cat" data-type="' + e.type + '">‹ ' + esc(info.label.replace('Reunión de ', 'Reuniones de ').replace('Reunión con familia', 'Reuniones con familias').replace(/^Claustro$/, 'Claustros')) + '</button>' +
+      '<h1 class="h1"><span aria-hidden="true">' + info.icon + '</span> ' + esc(e.title || info.label) + '</h1><div class="eyebrow">' + esc(L.formatLong(e.date)) + (e.time ? ' · ' + esc(e.time.replace(/^0/, '')) : '') + '</div></div></header>';
+    if (info.private) h += '<div class="banner"><span class="grow">Solo en este dispositivo: no se sube a Drive.</span></div>';
+    h += '<section class="card"><div class="row"><label class="field">Día<input type="date" value="' + esc(e.date) + '" data-change="reu-field" data-field="date" data-id="' + e.id + '"></label>' +
+      '<label class="field">Hora<input type="time" value="' + esc(e.time || '') + '" data-change="reu-field" data-field="time" data-id="' + e.id + '"></label>' +
+      '<label class="field grow">Título<input value="' + esc(e.title || '') + '" placeholder="' + esc(info.label) + '" data-change="reu-field" data-field="title" data-id="' + e.id + '"></label>' +
+      '<label class="field grow">Lugar<input value="' + esc(e.place || '') + '" data-change="reu-field" data-field="place" data-id="' + e.id + '"></label></div>' +
+      '<label class="field">Notas de la reunión<textarea class="meeting-notes" rows="16" placeholder="Orden del día, acuerdos, tareas…" data-change="reu-field" data-field="notes" data-id="' + e.id + '">' + esc(e.notes || '') + '</textarea></label>' +
+      '<div class="modal-foot"><button class="btn danger" data-action="reu-del" data-id="' + e.id + '">Borrar reunión</button><span class="small muted">Se guarda solo al salir de cada casilla.</span></div></section>';
+    return h + '</div></div>';
+  }
+
+  // ----- Recordatorios -----
+  const LIST_COLORS = {
+    amarillo: { bg: '#FFF8DB', line: '#F3E2A0', ink: '#7A5A00' }, azul: { bg: '#EAF0FE', line: '#C9D6FB', ink: '#1E40AF' },
+    verde: { bg: '#EAF7EE', line: '#C7E8D1', ink: '#166534' }, rosa: { bg: '#FDF2F8', line: '#F5CFE3', ink: '#9D174D' },
+    lila: { bg: '#F1EEFB', line: '#DAD2F5', ink: '#5B21B6' }, naranja: { bg: '#FFF1E8', line: '#F8D5BE', ink: '#9A3412' }, gris: { bg: '#FFFFFF', line: '#E3E6EE', ink: '#1F2A44' }
+  };
+  function recItemHtml(l, i) {
+    return '<div class="row rec-item" style="flex-wrap:nowrap"><label class="task grow' + (i.done ? ' done' : '') + '"><input type="checkbox" data-change="rec-toggle" data-list="' + l.id + '" data-id="' + i.id + '"' + (i.done ? ' checked' : '') + '><span class="task-text">' + segsHtml(L.textToSegs(i.text)) + '</span></label>' +
+      '<button class="btn small ghost" data-action="rec-del" data-list="' + l.id + '" data-id="' + i.id + '" aria-label="Borrar recordatorio">✕</button></div>';
+  }
+  function viewRecordatorios() {
+    let h = '<div class="layout"><div class="full"><header class="topbar"><div><div class="eyebrow">Recordatorios</div><h1 class="h1">Mis listas</h1></div><button class="btn primary" data-action="list-new">+ Nueva lista</button></header><div class="rec-grid">';
+    data.listas.forEach(l => {
+      const c = LIST_COLORS[l.color] || LIST_COLORS.gris;
+      const pending = l.items.filter(i => !i.done).length, done = l.items.length - pending;
+      h += '<section class="rec-box' + (l.fixed ? ' fixed' : '') + '" style="background:' + c.bg + ';border-color:' + c.line + '"><div class="card-head"><h2 style="color:' + c.ink + '"><span aria-hidden="true">' + esc(l.emoji || '•') + '</span> ' + esc(l.name) + '</h2><span class="small" style="font-weight:700;color:' + c.ink + '">' + pending + '</span></div>' +
+        (l.items.length ? l.items.map(i => recItemHtml(l, i)).join('') : '<div class="empty">Lista vacía.</div>') +
+        '<div class="row" style="flex-wrap:nowrap"><input class="rec-input" id="rec-in-' + l.id + '" placeholder="Añadir…" data-enter="rec-add" data-list="' + l.id + '" aria-label="Nuevo en ' + esc(l.name) + '"><button class="btn small" data-action="rec-add" data-list="' + l.id + '">Añadir</button></div>' +
+        '<div class="row" style="justify-content:space-between">' + (done ? '<button class="btn small ghost" data-action="rec-clear" data-list="' + l.id + '">Quitar hechos (' + done + ')</button>' : '<span></span>') +
+        (l.fixed ? '<span class="small muted">Lista fija</span>' : '<button class="btn small ghost" data-action="list-edit" data-list="' + l.id + '">Editar lista</button>') + '</div></section>';
+    });
+    h += '<button class="rec-new" data-action="list-new"><span>+</span>Nueva lista</button>';
+    return h + '</div></div></div>';
+  }
+  const LIST_EMOJIS = ['📌', '✅', '🖨️', '📚', '🎒', '📞', '🧾', '🎉', '📻', '🛒', '💡', '🗓️'];
+  function listModal(id) {
+    const l = id ? data.listas.find(x => x.id === id) : null;
+    ui.modal = { type: 'list', id, color: l ? l.color : 'azul', emoji: l ? l.emoji : '📌' };
+    renderListModal(l);
+  }
+  function renderListModal(l) {
+    const m = ui.modal;
+    const name = document.getElementById('ls-name') ? document.getElementById('ls-name').value : (l ? l.name : '');
+    const h = '<h2>' + (l ? 'Editar lista' : 'Nueva lista') + '</h2><label class="field">Nombre<input id="ls-name" value="' + esc(name) + '" placeholder="Por ejemplo: Fotocopias"></label>' +
+      '<div class="field">Emoji<div class="row">' + LIST_EMOJIS.map(e => '<button class="btn icon' + (m.emoji === e ? ' primary' : '') + '" data-action="ls-emoji" data-emoji="' + e + '" aria-label="Emoji ' + e + '">' + e + '</button>').join('') + '</div></div>' +
+      '<div class="field">Color<div class="row">' + Object.keys(LIST_COLORS).filter(k => k !== 'amarillo').map(k => '<button class="swatch' + (m.color === k ? ' sel' : '') + '" style="background:' + LIST_COLORS[k].bg + ';border-color:' + LIST_COLORS[k].line + '" data-action="ls-color" data-color="' + k + '" aria-label="Color ' + k + '"></button>').join('') + '</div></div>' +
+      '<div class="modal-foot">' + (l ? '<button class="btn danger" data-action="list-del" data-list="' + l.id + '">Borrar lista</button>' : '<span></span>') + '<div class="row"><button class="btn" data-action="modal-close">Cancelar</button><button class="btn primary" data-action="ls-save">Guardar</button></div></div>';
+    openModal(h);
+  }
+  function addRecItem(listId) {
+    const inp = document.getElementById('rec-in-' + listId); if (!inp) return;
+    const text = inp.value.trim(); if (!text) return;
+    const l = data.listas.find(x => x.id === listId); if (!l) return;
+    l.items.push({ id: L.uid('r'), text, done: false, createdAt: Date.now() });
+    ui.focusAfter = 'rec-in-' + listId;
+    commit();
+  }
+
   // ----- Más -----
   function viewMas() {
-    let h = '<div class="layout"><div class="full"><header class="topbar"><div><div class="eyebrow">Más</div><h1 class="h1">Ajustes y herramientas</h1></div><div class="row">' + syncChipHtml() + navTabs() + '</div></header>';
+    let h = '<div class="layout"><div class="full"><header class="topbar"><div><div class="eyebrow">Más</div><h1 class="h1">Ajustes y herramientas</h1></div></header>';
     h += importCard() + pendCard() + googleCard() + horarioCard() + noLectivosCard() + backupCard();
     h += '<p class="small muted">Agenda docente · versión ' + VERSION + '</p>';
     return h + '</div></div>';
@@ -552,6 +715,7 @@
     if (r.updated) parts.push(r.updated + ' actualizadas');
     if (r.changed) parts.push(r.changed + ' con cambios que habías editado (te avisaré)');
     if (r.removed) parts.push(r.removed + ' quitadas porque ya no están en el documento');
+    L.excursionConflicts(tmp).filter(c => c.event.date >= monday && c.event.date <= friday).forEach(c => res.warnings.push('El ' + L.formatLong(c.event.date) + ' hay excursión (' + (c.event.title || 'sin título') + ') y caen ' + c.sessions.length + ' sesiones. Al cargar te preguntaré si las desplazo.'));
     imp.preview = { items, warnings: res.warnings, summary: parts.join(' · ') };
   }
 
@@ -587,11 +751,22 @@
 
   function noLectivosCard() {
     const list = (data.noLectivos || []).slice().sort();
-    return '<section class="card"><h2>Días no lectivos</h2><p class="small muted" style="margin:0">Festivos y días sin clase: la app no coloca sesiones en ellos.</p>' +
-      '<div class="row" style="align-items:flex-end"><label class="field">Fecha<input type="date" id="nl-date"></label><button class="btn" data-action="nl-add">Añadir</button></div>' +
-      (list.length ? '<div class="row">' + list.map(d => '<span class="chip">' + esc(L.formatShort(d) + ' ' + L.MONTHS[L.parseISO(d).getMonth()].slice(0, 3)) + ' <button class="btn small ghost" style="min-height:28px;padding:0 4px" data-action="nl-del" data-date="' + d + '" aria-label="Quitar">✕</button></span>').join('') + '</div>' : '') + '</section>';
+    const info = data.noLectivoInfo || {};
+    // Agrupa días seguidos con el mismo motivo (por ejemplo, unas vacaciones).
+    const groups = [];
+    list.forEach(d => {
+      const it = info[d] || { tipo: 'otro', motivo: '' };
+      const g = groups[groups.length - 1];
+      if (g && g.tipo === it.tipo && g.motivo === it.motivo && L.addDays(g.to, L.weekday(g.to) === 5 ? 3 : 1) === d) { g.to = d; g.days.push(d); }
+      else groups.push({ from: d, to: d, tipo: it.tipo, motivo: it.motivo, days: [d] });
+    });
+    const fmt = d => L.formatShort(d) + ' ' + L.MONTHS[L.parseISO(d).getMonth()].slice(0, 3);
+    return '<section class="card"><h2>Días no lectivos</h2><p class="small muted" style="margin:0">Festivos, días de libre disposición y vacaciones: la app no coloca sesiones en ellos y salen en el Mes.</p>' +
+      '<div class="row" style="align-items:flex-end"><label class="field">Desde<input type="date" id="nl-from"></label><label class="field">Hasta (opcional)<input type="date" id="nl-to"></label>' +
+      '<label class="field">Tipo<select id="nl-tipo">' + Object.keys(L.NOLECTIVO_TIPOS).map(k => '<option value="' + k + '">' + L.NOLECTIVO_TIPOS[k] + '</option>').join('') + '</select></label>' +
+      '<label class="field grow">Motivo<input id="nl-motivo" placeholder="Por ejemplo: Carnaval"></label><button class="btn" data-action="nl-add">Añadir</button></div>' +
+      (groups.length ? '<div class="nl-list">' + groups.map(g => '<div class="row" style="flex-wrap:nowrap"><span class="grow small"><b>' + esc(g.from === g.to ? fmt(g.from) : fmt(g.from) + ' – ' + fmt(g.to)) + '</b> · ' + esc(L.NOLECTIVO_TIPOS[g.tipo] || '') + (g.motivo ? ' · ' + esc(g.motivo) : '') + '</span><button class="btn small ghost" data-action="nl-del" data-dates="' + g.days.join(',') + '" aria-label="Quitar">✕</button></div>').join('') + '</div>' : '') + '</section>';
   }
-
   function backupCard() {
     return '<section class="card"><h2>Copia de seguridad</h2><p class="small muted" style="margin:0">Además de Drive, puedes descargar una copia completa (incluye las notas de familias de este dispositivo).</p><div class="row"><button class="btn" data-action="backup-download">Descargar copia</button><label class="btn">Restaurar una copia<input type="file" accept="application/json,.json" data-change="backup-restore" hidden></label></div></section>';
   }
@@ -686,26 +861,34 @@
     closeModal(); commit(); toast('Sesión guardada');
   }
 
-  function eventoModal(id, date) {
-    const e = id ? (data.eventos.find(x => x.id === id) || (local.familia || []).find(x => x.id === id)) : null;
+  function findEvent(id) { return data.eventos.find(x => x.id === id) || (local.familia || []).find(x => x.id === id); }
+  function eventoModal(id, date, presetType) {
+    const e = id ? findEvent(id) : null;
     ui.modal = { type: 'evento', id };
-    const type = e ? e.type || 'otro' : 'ciclo';
-    const h = '<h2>' + (e ? 'Editar evento' : 'Nuevo evento') + '</h2><div class="row"><label class="field">Tipo<select id="ev-type" data-change="ev-type">' + Object.keys(TYPES).map(k => '<option value="' + k + '"' + (k === type ? ' selected' : '') + '>' + TYPES[k] + '</option>').join('') + '</select></label>' +
-      '<label class="field">Día<input type="date" id="ev-date" value="' + esc(e ? e.date : date) + '"></label><label class="field">Hora<input type="time" id="ev-time" value="' + esc(e ? e.time || '' : '') + '"></label></div>' +
-      '<label class="field">Título<input id="ev-title" value="' + esc(e ? e.title || '' : '') + '" placeholder="' + esc(TYPES[type]) + '"></label><label class="field">Lugar<input id="ev-place" value="' + esc(e ? e.place || '' : '') + '"></label>' +
-      '<label class="field">Notas<textarea id="ev-notes" rows="4">' + esc(e ? e.notes || '' : '') + '</textarea></label>' +
+    const type = e ? e.type || 'otro' : (presetType || 'evento');
+    const opt = k => '<option value="' + k + '"' + (k === type ? ' selected' : '') + '>' + et(k).icon + ' ' + et(k).label + '</option>';
+    const h = '<h2>' + (e ? 'Editar' : 'Añadir al calendario') + '</h2>' +
+      '<div class="row"><label class="field">Tipo<select id="ev-type" data-change="ev-type"><optgroup label="Especiales (salen en el Mes y en la Semana)">' + L.SPECIAL_TYPES.map(opt).join('') + '</optgroup><optgroup label="Reuniones">' + L.REUNION_TYPES.map(opt).join('') + '</optgroup><optgroup label="Otros">' + opt('otro') + '</optgroup></select></label>' +
+      '<label class="field">Día<input type="date" id="ev-date" value="' + esc(e ? e.date : date) + '"></label><label class="field">Empieza<input type="time" id="ev-time" value="' + esc(e ? e.time || '' : '') + '"></label><label class="field">Acaba<input type="time" id="ev-end" value="' + esc(e ? e.endTime || '' : '') + '"></label></div>' +
+      '<label class="field">Título<input id="ev-title" value="' + esc(e ? e.title || '' : '') + '" placeholder="' + esc(et(type).label) + '"></label>' +
+      '<div class="row"><label class="field grow">Lugar<input id="ev-place" value="' + esc(e ? e.place || '' : '') + '"></label>' +
+      '<label class="field" id="ev-area-wrap" style="' + (type === 'examen' ? '' : 'display:none') + '">Área<select id="ev-area"><option value="">—</option>' + L.AREA_ORDER.map(k => '<option value="' + k + '"' + (e && e.area === k ? ' selected' : '') + '>' + A[k].name + '</option>').join('') + '</select></label></div>' +
+      '<label class="field">Notas<textarea id="ev-notes" rows="5">' + esc(e ? e.notes || '' : '') + '</textarea></label>' +
       '<div class="banner" id="ev-fam" style="' + (type === 'familia' ? '' : 'display:none') + '"><span class="grow">Las reuniones con familias se guardan <b>solo en este dispositivo</b>: no se suben a Drive ni aparecen en la PIM.</span></div>' +
+      '<div class="banner" id="ev-exc" style="' + (type === 'excursion' ? '' : 'display:none') + '"><span class="grow">Si pones hora de inicio y de fin, solo se tienen en cuenta esas horas; si no, todo el día. Si hay sesiones planificadas, te avisaré para que decidas.</span></div>' +
       '<div class="modal-foot">' + (e ? '<button class="btn danger" data-action="evento-del" data-id="' + e.id + '">Borrar</button>' : '<span></span>') + '<div class="row"><button class="btn" data-action="modal-close">Cancelar</button><button class="btn primary" data-action="ev-save">Guardar</button></div></div>';
     openModal(h);
   }
   function saveEvento() {
     const v = id => document.getElementById(id).value.trim();
-    const e = { id: ui.modal.id || L.uid('e'), type: v('ev-type'), date: v('ev-date'), time: v('ev-time'), title: v('ev-title'), place: v('ev-place'), notes: v('ev-notes') };
+    const old = ui.modal.id ? findEvent(ui.modal.id) : null;
+    const e = Object.assign({}, old || {}, { id: ui.modal.id || L.uid('e'), type: v('ev-type'), date: v('ev-date'), time: v('ev-time'), endTime: v('ev-end'), title: v('ev-title'), place: v('ev-place'), notes: v('ev-notes'), area: v('ev-type') === 'examen' ? v('ev-area') || null : null });
     if (!e.date) { toast('Pon el día'); return; }
+    if (old && (old.date !== e.date || old.time !== e.time || old.endTime !== e.endTime)) delete e.keepSessions;
     data.eventos = data.eventos.filter(x => x.id !== e.id);
     local.familia = (local.familia || []).filter(x => x.id !== e.id);
     if (e.type === 'familia') { local.familia.push(e); saveLocal(); } else data.eventos.push(e);
-    closeModal(); commit(); toast('Evento guardado');
+    closeModal(); commit(); toast('Guardado');
   }
 
   function simpleTextModal(kind, date) {
@@ -795,7 +978,8 @@
     ui.date = (t >= monday && t <= L.addDays(monday, 4)) ? defaultDate() : monday;
     ui.expanded = null;
     commit();
-    toast('Semana cargada: ' + res.report.added + ' sesiones nuevas' + (res.report.pendientes.length ? ', ' + res.report.pendientes.length + ' en Pendientes' : ''));
+    const exc = L.excursionConflicts(data).filter(c => c.event.date >= monday && c.event.date <= L.addDays(monday, 4));
+    toast('Semana cargada: ' + res.report.added + ' sesiones nuevas' + (res.report.pendientes.length ? ', ' + res.report.pendientes.length + ' en Pendientes' : '') + (exc.length ? '. Ojo: hay excursión con sesiones ese día (mira el aviso).' : ''));
   }
   async function refreshWeek(monday) {
     const wk = data.weeks[monday]; if (!wk || !wk.docId) return;
@@ -858,7 +1042,41 @@
     const act = el.dataset.action, d = el.dataset;
     if (act === 'modal-back') { if (e.target === el) closeModal(); return; }
     switch (act) {
-      case 'nav': ui.view = d.view; if (d.view === 'semana' || d.view === 'areas') ui.weekMonday = ui.weekMonday || L.mondayOf(ui.date); render(); window.scrollTo(0, 0); break;
+      case 'nav': ui.view = d.view; if (d.view === 'semana' || d.view === 'areas') ui.weekMonday = ui.weekMonday || L.mondayOf(ui.date);
+        if (d.view === 'mes') ui.month = ui.month || ui.date.slice(0, 8) + '01';
+        if (d.view === 'reuniones') { ui.reuCat = null; ui.reuOpen = null; }
+        render(); window.scrollTo(0, 0); break;
+      case 'mes-prev': case 'mes-next': { const m = L.parseISO(ui.month || ui.date.slice(0, 8) + '01'); m.setMonth(m.getMonth() + (act === 'mes-next' ? 1 : -1)); ui.month = L.toISO(m).slice(0, 8) + '01'; render(); break; }
+      case 'mes-this': ui.month = L.todayISO().slice(0, 8) + '01'; render(); break;
+      case 'mes-day': mesDayModal(d.date); break;
+      case 'go-day': closeModal(); ui.view = 'hoy'; ui.date = d.date; ui.expanded = null; render(); window.scrollTo(0, 0); break;
+      case 'open-session': { const sx = data.sessions[d.id]; if (sx && sx.date) { closeModal(); ui.view = 'hoy'; ui.date = sx.date; ui.expanded = { date: sx.date, key: sx.slot == null ? 'n:' + sx.id : String(sx.slot) }; render(); window.scrollTo(0, 0); } break; }
+      case 'exc-move': { const r = L.moveForExcursion(data, d.id); commit(); toast(r.changes.length ? r.changes.length + ' sesiones desplazadas' + (r.changes.some(c => !c.to) ? ' (alguna a Pendientes)' : '') : 'No había nada que mover'); break; }
+      case 'exc-keep': { const ev = data.eventos.find(x => x.id === d.id); if (ev) { ev.keepSessions = true; commit(); toast('Se quedan como están'); } break; }
+      case 'reu-cat': ui.view = 'reuniones'; ui.reuCat = d.type; ui.reuOpen = null; render(); window.scrollTo(0, 0); break;
+      case 'reu-back': ui.reuCat = null; ui.reuOpen = null; render(); break;
+      case 'reu-open': ui.reuOpen = d.id; render(); window.scrollTo(0, 0); break;
+      case 'reu-new': {
+        const t = d.type; const e = { id: L.uid('e'), type: t, date: L.todayISO(), time: '', title: '', place: '', notes: '' };
+        if (t === 'familia') { local.familia = local.familia || []; local.familia.push(e); saveLocal(); render(); } else { data.eventos.push(e); commit(); }
+        ui.reuOpen = e.id; render(); window.scrollTo(0, 0); break;
+      }
+      case 'reu-del': if (confirm('¿Borrar esta reunión y sus notas?')) { const e = findEvent(d.id); data.eventos = data.eventos.filter(x => x.id !== d.id); local.familia = (local.familia || []).filter(x => x.id !== d.id); saveLocal(); ui.reuOpen = null; ui.reuCat = e ? e.type : ui.reuCat; commit(); } break;
+      case 'rec-add': addRecItem(d.list); break;
+      case 'rec-del': { const l = data.listas.find(x => x.id === d.list); if (l) { l.items = l.items.filter(i => i.id !== d.id); commit(); } break; }
+      case 'rec-clear': { const l = data.listas.find(x => x.id === d.list); if (l) { l.items = l.items.filter(i => !i.done); commit(); } break; }
+      case 'list-new': listModal(null); break;
+      case 'list-edit': listModal(d.list); break;
+      case 'list-del': { const l = data.listas.find(x => x.id === d.list); if (l && !l.fixed && confirm('¿Borrar la lista «' + l.name + '» y todo lo que tiene?')) { data.listas = data.listas.filter(x => x.id !== l.id); closeModal(); commit(); } break; }
+      case 'ls-emoji': ui.modal.emoji = d.emoji; renderListModal(ui.modal.id ? data.listas.find(x => x.id === ui.modal.id) : null); break;
+      case 'ls-color': ui.modal.color = d.color; renderListModal(ui.modal.id ? data.listas.find(x => x.id === ui.modal.id) : null); break;
+      case 'ls-save': {
+        const name = document.getElementById('ls-name').value.trim(); if (!name) { toast('Ponle un nombre'); break; }
+        const l = ui.modal.id ? data.listas.find(x => x.id === ui.modal.id) : null;
+        if (l) Object.assign(l, { name, emoji: ui.modal.emoji, color: ui.modal.color });
+        else data.listas.push({ id: L.uid('l'), name, emoji: ui.modal.emoji, color: ui.modal.color, items: [] });
+        closeModal(); commit(); break;
+      }
       case 'day-prev': stepDay(-1); break;
       case 'day-next': stepDay(1); break;
       case 'day-today': ui.date = defaultDate(); ui.expanded = null; render(); break;
@@ -880,8 +1098,8 @@
       case 'tarea-add': simpleTextModal('tarea'); break;
       case 'tarea-del': data.tareas = data.tareas.filter(t => t.id !== d.id); commit(); break;
       case 'tx-save': saveText(); break;
-      case 'evento-add': eventoModal(null, d.date || ui.date); break;
-      case 'evento-edit': eventoModal(d.id); break;
+      case 'evento-add': closeModal(); eventoModal(null, d.date || ui.date, d.type); break;
+      case 'evento-edit': { closeModal(); const e = findEvent(d.id); if (e && L.REUNION_TYPES.includes(e.type)) { ui.view = 'reuniones'; ui.reuCat = e.type; ui.reuOpen = e.id; render(); window.scrollTo(0, 0); } else eventoModal(d.id); break; }
       case 'evento-del': data.eventos = data.eventos.filter(x => x.id !== d.id); local.familia = (local.familia || []).filter(x => x.id !== d.id); saveLocal(); closeModal(); commit(); break;
       case 'ev-save': saveEvento(); break;
       case 'ed-save': saveEdit(); break;
@@ -907,8 +1125,13 @@
       case 'hz-save': saveHorario(); break;
       case 'hz-add': data.horario.slots.push({ start: '13:30', end: '14:00' }); for (let k = 1; k <= 5; k++) (data.horario.days[k] = data.horario.days[k] || []).push(''); render(); break;
       case 'hz-remove': if (data.horario.slots.length > 1 && confirm('¿Quitar la última franja del horario?')) { data.horario.slots.pop(); for (let k = 1; k <= 5; k++) (data.horario.days[k] || []).pop(); commit(); } break;
-      case 'nl-add': { const v = document.getElementById('nl-date').value; if (v && !data.noLectivos.includes(v)) { data.noLectivos.push(v); commit(); } break; }
-      case 'nl-del': data.noLectivos = data.noLectivos.filter(x => x !== d.date); commit(); break;
+      case 'nl-add': {
+        const from = document.getElementById('nl-from').value, to = document.getElementById('nl-to').value;
+        if (!from) { toast('Pon la fecha'); break; }
+        L.addNoLectivo(data, from, to || from, document.getElementById('nl-tipo').value, document.getElementById('nl-motivo').value.trim());
+        commit(); toast('Añadido'); break;
+      }
+      case 'nl-del': (d.dates || d.date || '').split(',').filter(Boolean).forEach(x => L.removeNoLectivo(data, x)); commit(); break;
       case 'backup-download': downloadBackup(); break;
       case 'pim-open': ui.pim = d.sid; renderPim(); break;
       case 'pim-go': ui.pim = d.sid; renderPim(); break;
@@ -938,7 +1161,17 @@
       case 'pp-task': { const s = data.sessions[ui.modal.sid]; const t = s.tasks.find(x => x.id === d.tid); t.done = el.checked; data.updatedAt = Date.now(); localStorage.setItem(KEY_DATA, JSON.stringify(data)); scheduleSync(); postponeModal(); render(); break; }
       case 'pp-date': ui.modal.date = el.value; ui.modal.slot = ''; postponeModal(); break;
       case 'pp-slot': ui.modal.slot = el.value; break;
-      case 'ev-type': { const f = document.getElementById('ev-fam'); if (f) f.style.display = el.value === 'familia' ? '' : 'none'; break; }
+      case 'ev-type': {
+        const show = (id, on) => { const x = document.getElementById(id); if (x) x.style.display = on ? '' : 'none'; };
+        show('ev-fam', el.value === 'familia'); show('ev-exc', el.value === 'excursion'); show('ev-area-wrap', el.value === 'examen'); break;
+      }
+      case 'rec-toggle': { const l = data.listas.find(x => x.id === d.list); const i = l && l.items.find(x => x.id === d.id); if (i) { i.done = el.checked; i.doneAt = el.checked ? Date.now() : null; commit(); } break; }
+      case 'reu-field': {
+        const e = findEvent(d.id); if (!e) break;
+        e[d.field] = el.value.trim ? (d.field === 'notes' ? el.value : el.value.trim()) : el.value;
+        if (e.type === 'familia') { saveLocal(); render(); } else commit();
+        toast('Guardado'); break;
+      }
       case 'backup-restore': if (el.files && el.files[0]) restoreBackup(el.files[0]); el.value = ''; break;
       default: break;
     }
@@ -946,6 +1179,7 @@
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') { if (ui.modal) closeModal(); else if (ui.pim) { ui.pim = null; renderPim(); } }
+    if (e.key === 'Enter' && e.target && e.target.dataset && e.target.dataset.enter === 'rec-add') { e.preventDefault(); addRecItem(e.target.dataset.list); }
   });
 
   // Reloj y «ahora»: cada 30 s se actualiza la PIM; cada minuto, la vista de hoy si no estás escribiendo.

@@ -11,6 +11,24 @@
   };
   const AREA_ORDER = ['MAT', 'LCL', 'CONO'];
 
+  // Tipos de evento. group: 'reunion' (apartado Reuniones) | 'especial' (Mes y franja de la Semana) | 'otro'.
+  const EVENT_TYPES = {
+    ciclo:     { label: 'Reunión de ciclo',     short: 'Ciclo',     group: 'reunion',  emoji: '👩‍🏫👨‍🏫👩‍🏫👨‍🏫', icon: '👩‍🏫', tint: '#EAF0FE', ink: '#1E40AF' },
+    nivel:     { label: 'Reunión de nivel',     short: 'Nivel',     group: 'reunion',  emoji: '👩‍🏫👩‍🏫👨‍🏫', icon: '👩‍🏫', tint: '#F1EEFB', ink: '#5B21B6', badge: 'EQUIPO ABC' },
+    proyecto:  { label: 'Reunión de proyectos', short: 'Proyectos', group: 'reunion',  emoji: '🎧🎙️📻', icon: '🎧', tint: '#FDF2F8', ink: '#9D174D' },
+    claustro:  { label: 'Claustro',             short: 'Claustro',  group: 'reunion',  emoji: '🏫', icon: '🏫', tint: '#EAF7EE', ink: '#166534' },
+    familia:   { label: 'Reunión con familia',  short: 'Familias',  group: 'reunion',  emoji: '👨‍👩‍👧‍👦', icon: '👨‍👩‍👧', tint: '#FFF1E8', ink: '#9A3412', private: true },
+    radio:     { label: 'Radio escolar',        short: 'Radio',     group: 'especial', emoji: '📻', icon: '📻', tint: '#FCE7F3', ink: '#9D174D' },
+    evento:    { label: 'Evento del cole',      short: 'Evento',    group: 'especial', emoji: '🎉', icon: '🎉', tint: '#FEF3C7', ink: '#92400E' },
+    examen:    { label: 'Examen',               short: 'Examen',    group: 'especial', emoji: '📝', icon: '📝', tint: '#FEE2E2', ink: '#991B1B' },
+    excursion: { label: 'Excursión / salida',   short: 'Excursión', group: 'especial', emoji: '🚌', icon: '🚌', tint: '#DCFCE7', ink: '#166534' },
+    especial:  { label: 'Charla, acto o grabación', short: 'Especial', group: 'especial', emoji: '🎤', icon: '🎤', tint: '#E0F2FE', ink: '#075985' },
+    otro:      { label: 'Otro',                 short: 'Otro',      group: 'otro',     emoji: '📌', icon: '📌', tint: '#E9ECF3', ink: '#3A4256' }
+  };
+  const REUNION_TYPES = ['ciclo', 'nivel', 'proyecto', 'claustro', 'familia'];
+  const SPECIAL_TYPES = ['radio', 'evento', 'examen', 'excursion', 'especial'];
+  const NOLECTIVO_TIPOS = { festivo: 'Festivo', libre: 'Libre disposición', vacaciones: 'Vacaciones', otro: 'Sin clase' };
+
   // ---------- Horario por defecto (el del usuario) ----------
   const DEFAULT_HORARIO = {
     slots: [
@@ -89,13 +107,13 @@
   }
 
   // Siguiente hora del área después de (date, slot). slot null = antes de empezar ese día.
-  function nextAreaSlot(state, date, slot, area, afterExclusive = true) {
+  function nextAreaSlot(state, date, slot, area, afterExclusive = true, isBlocked) {
     let d = date;
     let start = slot == null ? 0 : (afterExclusive ? slot + 1 : slot);
     for (let n = 0; n < 60; n++) {
       if (isLectivo(state, d)) {
         const labels = labelsFor(state.horario, d);
-        for (let j = start; j < labels.length; j++) if (labelToArea(labels[j]) === area) return { date: d, slot: j };
+        for (let j = start; j < labels.length; j++) if (labelToArea(labels[j]) === area && !(isBlocked && isBlocked(d, j))) return { date: d, slot: j };
       }
       d = addDays(d, 1); start = 0;
     }
@@ -367,7 +385,9 @@
       notes: {},      // fecha -> [{ id, segs, source }]
       tareas: [],     // { id, text, area, done, createdAt }
       eventos: [],    // { id, date, time, title, place, type }
-      areaInfo: {}    // lunes -> { MAT: { unidad, obs }, … }
+      areaInfo: {},   // lunes -> { MAT: { unidad, obs }, … }
+      noLectivoInfo: {}, // fecha -> { tipo, motivo }
+      listas: [importantList()] // recordatorios: [{ id, name, emoji, color, fixed, items: [{ id, text, done }] }]
     };
   }
 
@@ -572,13 +592,140 @@
     return { removed };
   }
 
+  // ---------- Eventos especiales, exámenes y excursiones ----------
+  const EXAM_RE = /ex[aá]men/i;
+  function isExamSession(x) { return EXAM_RE.test(x.title || ''); }
+  function eventsOn(state, date) { return (state.eventos || []).filter(e => e.date === date); }
+  // Lo especial de un día: eventos especiales + exámenes que vienen de las sesiones.
+  function specialsOn(state, date) {
+    const out = eventsOn(state, date).filter(e => SPECIAL_TYPES.includes(e.type)).map(e => ({ kind: 'event', type: e.type, title: e.title || EVENT_TYPES[e.type].label, time: e.time || '', id: e.id }));
+    Object.values(state.sessions).filter(x => x.date === date && isExamSession(x) && !out.some(o => o.type === 'examen' && o.area === x.area))
+      .forEach(x => out.push({ kind: 'session', type: 'examen', area: x.area, title: 'Examen de ' + AREAS[x.area].name, time: x.slot != null && state.horario.slots[x.slot] ? state.horario.slots[x.slot].start : '', id: x.id }));
+    return out.sort((a, b) => (a.time || '99').localeCompare(b.time || '99'));
+  }
+  function toMinutes(hhmm) { const [h, m] = String(hhmm).split(':').map(Number); return h * 60 + (m || 0); }
+  // Huecos del horario que ocupa una excursión (todo el día si no tiene horas).
+  function excursionBlocks(state, ev) {
+    return (date, slot) => {
+      if (date !== ev.date) return false;
+      if (!ev.time || !ev.endTime) return true;
+      const sl = state.horario.slots[slot]; if (!sl) return true;
+      return toMinutes(sl.start) < toMinutes(ev.endTime) && toMinutes(sl.end) > toMinutes(ev.time);
+    };
+  }
+  // Excursiones con sesiones planificadas en sus horas (y que no has decidido dejar).
+  function excursionConflicts(state) {
+    return (state.eventos || []).filter(e => e.type === 'excursion' && !e.keepSessions).map(ev => {
+      const blocked = excursionBlocks(state, ev);
+      const sessions = Object.values(state.sessions).filter(x => x.date === ev.date && x.slot != null && x.status !== 'done' && blocked(x.date, x.slot)).sort(cmpPos);
+      return { event: ev, sessions };
+    }).filter(c => c.sessions.length);
+  }
+  // Recoloca las sesiones de un área desde una posición, saltando huecos bloqueados. Lo que no cabe en la semana va a Pendientes.
+  function reflowArea(state, area, from, isBlocked) {
+    const weekEnd = fridayOf(from.date);
+    const list = Object.values(state.sessions).filter(x => x.area === area && x.date && x.slot != null && x.status !== 'done' && x.date <= weekEnd && cmpPos(x, from) >= 0).sort(cmpPos);
+    const ids = new Set(list.map(x => x.id));
+    const slots = []; let pos = { date: from.date, slot: from.slot };
+    let first = true;
+    while (slots.length < list.length) {
+      const nx = nextAreaSlot(state, pos.date, pos.slot, area, !first, isBlocked);
+      first = false;
+      if (!nx || nx.date > weekEnd) break;
+      const busy = Object.values(state.sessions).some(o => o.area === area && !ids.has(o.id) && o.date === nx.date && o.slot === nx.slot);
+      if (!busy) slots.push(nx);
+      pos = nx;
+    }
+    const changes = [];
+    list.forEach((x, i) => {
+      const old = { date: x.date, slot: x.slot };
+      if (slots[i]) { x.date = slots[i].date; x.slot = slots[i].slot; } else { x.date = null; x.slot = null; }
+      x.moved = true;
+      if (old.date !== x.date || old.slot !== x.slot) changes.push({ id: x.id, title: x.title, area, from: old, to: x.date ? { date: x.date, slot: x.slot } : null });
+    });
+    return changes;
+  }
+  // Corre las sesiones afectadas por una excursión (cada área, desde su primera sesión de ese día).
+  function moveForExcursion(state, eventId) {
+    const ev = (state.eventos || []).find(e => e.id === eventId); if (!ev) return { changes: [] };
+    const blocked = excursionBlocks(state, ev);
+    const affected = Object.values(state.sessions).filter(x => x.date === ev.date && x.slot != null && x.status !== 'done' && blocked(x.date, x.slot)).sort(cmpPos);
+    const changes = [];
+    AREA_ORDER.forEach(area => {
+      const firstOne = affected.find(x => x.area === area);
+      if (firstOne) changes.push(...reflowArea(state, area, { date: firstOne.date, slot: firstOne.slot }, blocked));
+    });
+    return { changes };
+  }
+
+  // ---------- Días no lectivos con tipo y motivo ----------
+  function addNoLectivo(state, from, to, tipo, motivo) {
+    state.noLectivos = state.noLectivos || []; state.noLectivoInfo = state.noLectivoInfo || {};
+    let d = from, n = 0; const end = to && to >= from ? to : from;
+    while (d <= end && n < 400) {
+      if (weekday(d) <= 5) {
+        if (!state.noLectivos.includes(d)) state.noLectivos.push(d);
+        state.noLectivoInfo[d] = { tipo: tipo || 'festivo', motivo: motivo || '' };
+      }
+      d = addDays(d, 1); n++;
+    }
+    state.noLectivos.sort();
+  }
+  function removeNoLectivo(state, date) {
+    state.noLectivos = (state.noLectivos || []).filter(x => x !== date);
+    if (state.noLectivoInfo) delete state.noLectivoInfo[date];
+  }
+
+  // ---------- Calendario del centro (se aplica una sola vez en cada dispositivo, sin tocar la fecha de cambios) ----------
+  const SEEDS = [
+    { id: 'nolectivos-2026-27-v1', days: [
+      ['2027-02-08', '2027-02-08', 'libre', 'Libre disposición'],
+      ['2027-02-09', '2027-02-09', 'festivo', 'Martes de Carnaval'],
+      ['2027-02-10', '2027-02-10', 'libre', 'Libre disposición'],
+      ['2027-03-22', '2027-03-26', 'vacaciones', 'Semana Santa'],
+      ['2027-05-03', '2027-05-03', 'libre', 'Libre disposición'],
+      ['2027-05-31', '2027-05-31', 'libre', 'Libre disposición']
+    ] },
+    { id: 'navidad-2027-v1', days: [
+      ['2027-01-01', '2027-01-08', 'vacaciones', 'Vacaciones de Navidad']
+    ] }
+  ];
+  function applySeeds(d) {
+    d.seeds = d.seeds || [];
+    SEEDS.forEach(seed => {
+      if (d.seeds.includes(seed.id)) return;
+      seed.days.forEach(([from, to, tipo, motivo]) => addNoLectivo(d, from, to, tipo, motivo));
+      d.seeds.push(seed.id);
+    });
+    return d;
+  }
+
+  // ---------- Recordatorios ----------
+  function importantList() { return { id: 'importante', name: 'IMPORTANTE', emoji: '⭐', color: 'amarillo', fixed: true, items: [] }; }
+  // Pone al día datos guardados con versiones anteriores.
+  function upgradeState(d) {
+    const e = emptyState();
+    Object.keys(e).forEach(k => { if (d[k] === undefined) d[k] = e[k]; });
+    if (!Array.isArray(d.listas) || !d.listas.length) d.listas = [importantList()];
+    if (!d.listas.some(l => l.id === 'importante')) d.listas.unshift(importantList());
+    if (d.tareas && d.tareas.length) {
+      let t = d.listas.find(l => l.id === 'tareas');
+      if (!t) { t = { id: 'tareas', name: 'Tareas', emoji: '✅', color: 'azul', items: [] }; d.listas.splice(1, 0, t); }
+      d.tareas.forEach(x => t.items.push({ id: x.id, text: x.text + (x.area && AREAS[x.area] ? ' (' + AREAS[x.area].short + ')' : ''), done: !!x.done, createdAt: x.createdAt || Date.now(), doneAt: x.doneAt || null }));
+      d.tareas = [];
+    }
+    return applySeeds(d);
+  }
+
   const api = {
     AREAS, AREA_ORDER, DEFAULT_HORARIO, DAY_NAMES, DAY_SHORT, MONTHS,
     norm, labelToArea, parseISO, toISO, todayISO, addDays, weekday, mondayOf, fridayOf, formatLong, formatShort, formatWeek, cmpPos,
     isLectivo, labelsFor, areaSlotsOnDate, weekAreaSlots, nextAreaSlot, nextFreeAreaSlot, sessionsAt, isOccupied,
     uid, clone, segsText, isSafeUrl, prettyUrl, textToSegs, linkLabel, looksLikeUrl,
     parseDocument, parseWeekLabel, blockToContent, contentHash, emptyState, importWeek,
-    carryRemaining, shiftArea, moveTo, placePendiente, removeWeek
+    carryRemaining, shiftArea, moveTo, placePendiente, removeWeek,
+    EVENT_TYPES, REUNION_TYPES, SPECIAL_TYPES, NOLECTIVO_TIPOS, isExamSession, eventsOn, specialsOn, excursionBlocks, excursionConflicts, reflowArea, moveForExcursion,
+    addNoLectivo, removeNoLectivo, upgradeState, applySeeds
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.AgendaLogic = api;
