@@ -5,7 +5,7 @@
   const A = L.AREAS;
 
   // ---------- Configuración ----------
-  const VERSION = '1.1.0';
+  const VERSION = '2.0.0';
   const CLIENT_ID = '544346515042-fhpftgvl1eoq07kq46h2hj0nevehoral.apps.googleusercontent.com';
   const REDIRECT_URI = 'https://adri-tech7.github.io/agenda-docente/';
   const SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/documents.readonly';
@@ -70,13 +70,28 @@
     try { const t = JSON.parse(localStorage.getItem(KEY_TOKEN)); if (t && t.exp > Date.now() + 60000) return t.value; } catch (e) { /* nada */ }
     return null;
   }
-  function signIn() {
-    if (!navigator.onLine) { toast('Sin conexión a internet'); return; }
+  function signIn(silent) {
+    if (!navigator.onLine) { if (!silent) toast('Sin conexión a internet'); return; }
     const state = L.uid('st');
     sessionStorage.setItem('oauth_state', state);
-    sessionStorage.setItem('oauth_return', JSON.stringify({ view: ui.view, date: ui.date, imp: ui.imp && ui.imp.url ? { url: ui.imp.url } : null }));
+    sessionStorage.setItem('oauth_silent', silent ? '1' : '');
+    sessionStorage.setItem('oauth_return', JSON.stringify({ view: ui.view, date: ui.date, weekMonday: ui.weekMonday, imp: ui.imp && ui.imp.url ? { url: ui.imp.url } : null }));
     const p = new URLSearchParams({ client_id: CLIENT_ID, redirect_uri: REDIRECT_URI, response_type: 'token', scope: SCOPES, include_granted_scopes: 'true', state });
+    if (silent) p.set('prompt', 'none');
+    if (local.email) p.set('login_hint', local.email);
     location.assign('https://accounts.google.com/o/oauth2/v2/auth?' + p.toString());
+  }
+  // Renueva el permiso de Google sin preguntar (si ya diste permiso antes). Como mucho, un intento cada 10 minutos.
+  function trySilentReconnect() {
+    if (!navigator.onLine || getToken() || !local.connected || local.needsInteractive) return false;
+    if (ui.modal || ui.pim || (ui.imp && ui.imp.parsed)) return false;
+    const typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+    if (typing) return false;
+    const last = Number(sessionStorage.getItem('silent_at') || 0);
+    if (Date.now() - last < 10 * 60 * 1000) return false;
+    sessionStorage.setItem('silent_at', String(Date.now()));
+    signIn(true);
+    return true;
   }
   function handleRedirect() {
     if (!location.hash || location.hash.length < 3) return false;
@@ -86,22 +101,29 @@
     const expected = sessionStorage.getItem('oauth_state');
     try {
       const ret = JSON.parse(sessionStorage.getItem('oauth_return') || 'null');
-      if (ret) { ui.view = ret.view || 'hoy'; ui.date = ret.date || ui.date; if (ret.imp) ui.imp = { url: ret.imp.url, mode: 'horas', pendFirst: true }; }
+      if (ret) { ui.view = ret.view || 'hoy'; ui.date = ret.date || ui.date; ui.weekMonday = ret.weekMonday || null; if (ret.imp) ui.imp = { url: ret.imp.url, mode: 'horas', pendFirst: true }; }
     } catch (e) { /* nada */ }
-    if (!expected || h.get('state') !== expected) { toast('No se pudo comprobar el inicio de sesión. Prueba otra vez.'); return true; }
-    if (h.has('error')) { toast('Google no ha dado permiso (' + h.get('error') + ').'); return true; }
+    const silent = sessionStorage.getItem('oauth_silent') === '1';
+    sessionStorage.removeItem('oauth_silent');
+    if (!expected || h.get('state') !== expected) { if (!silent) toast('No se pudo comprobar el inicio de sesión. Prueba otra vez.'); return true; }
+    if (h.has('error')) {
+      // En modo silencioso, Google pide que elijas cuenta o aceptes de nuevo: se hará al tocar «Conectar».
+      if (silent) { local.needsInteractive = true; saveLocal(); }
+      else toast('Google no ha dado permiso (' + h.get('error') + ').');
+      return true;
+    }
     localStorage.setItem(KEY_TOKEN, JSON.stringify({ value: h.get('access_token'), exp: Date.now() + Number(h.get('expires_in') || 3600) * 1000 }));
-    local.connected = true; saveLocal();
+    local.connected = true; local.needsInteractive = false; saveLocal();
     const sc = h.get('scope') || '';
     if (!sc.includes('drive.file') || !sc.includes('documents.readonly')) toast('Falta algún permiso. Vuelve a conectar y marca todas las casillas.');
-    else toast('Conectado con Google');
+    else if (!silent) toast('Conectado con Google');
     return true;
   }
   function disconnect() {
     const t = getToken();
     localStorage.removeItem(KEY_TOKEN);
     if (t) fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(t), { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }).catch(() => {});
-    local.connected = false; local.driveFileId = null; saveLocal(); render(); toast('Desconectado de Google');
+    local.connected = false; local.driveFileId = null; local.email = null; local.needsInteractive = false; saveLocal(); render(); toast('Desconectado de Google');
   }
 
   class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
@@ -160,6 +182,9 @@
         }
       }
       local.lastSync = Date.now(); local.lastError = null;
+      if (!local.email) {
+        try { const ab = await (await gfetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)')).json(); local.email = ab.user && ab.user.emailAddress || null; } catch (e) { /* no importa */ }
+      }
     } catch (e) {
       local.lastError = e.message;
       if (e.status === 401) { if (interactive) signIn(); }
@@ -191,23 +216,31 @@
   }
 
   // ---------- Pintar ----------
+  // Si al redibujar se pierde el foco de una casilla, su «change» guarda y pide otro dibujo: se hace al terminar.
+  let rendering = false, renderAgain = false;
   function render() {
     const r = $root(); if (!r) return;
-    if (ui.view === 'hoy') r.innerHTML = viewHoy();
-    else if (ui.view === 'semana') r.innerHTML = viewSemana();
-    else r.innerHTML = viewMas();
-    renderSyncChip();
-    renderPim();
+    if (rendering) { renderAgain = true; return; }
+    rendering = true;
+    try {
+      const ae = document.activeElement;
+      if (ae && r.contains(ae) && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) ae.blur();
+      const html = ui.view === 'hoy' ? viewHoy() : ui.view === 'semana' ? viewSemana() : ui.view === 'areas' ? viewAreas() : viewMas();
+      r.innerHTML = html;
+      renderSyncChip();
+      renderPim();
+    } finally { rendering = false; }
+    if (renderAgain) { renderAgain = false; render(); }
   }
 
   function navTabs() {
     const t = (v, label) => '<button data-action="nav" data-view="' + v + '"' + (ui.view === v ? ' aria-current="page"' : '') + '>' + label + '</button>';
-    return '<nav class="tabs" aria-label="Secciones">' + t('hoy', 'Hoy') + t('semana', 'Semana') + t('mas', 'Más') + '</nav>';
+    return '<nav class="tabs" aria-label="Secciones">' + t('hoy', 'Hoy') + t('semana', 'Semana') + t('areas', 'Áreas') + t('mas', 'Más') + '</nav>';
   }
   function syncChipHtml() {
     let cls = '', txt = '';
     if (ui.syncing) { cls = 'pending'; txt = 'Guardando en Drive…'; }
-    else if (!getToken()) { cls = dirty() ? 'pending' : ''; txt = local.connected ? (dirty() ? 'Cambios sin guardar en Drive · Sincronizar' : 'Toca para sincronizar con Drive') : 'Sin conectar a Google · Conectar'; }
+    else if (!getToken()) { cls = dirty() ? 'pending' : ''; txt = local.connected ? (local.needsInteractive ? 'Toca para volver a conectar con Google' : dirty() ? 'Cambios sin guardar en Drive · Sincronizar' : 'Toca para sincronizar con Drive') : 'Sin conectar a Google · Conectar'; }
     else if (dirty()) { cls = 'pending'; txt = 'Cambios pendientes de guardar'; }
     else { cls = 'ok'; txt = local.lastSync ? 'Guardado en Drive · ' + new Date(local.lastSync).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) : 'Conectado a Drive'; }
     return '<button class="sync ' + cls + '" data-action="g-sync" id="sync-chip"><span class="d"></span>' + esc(txt) + '</button>';
@@ -392,6 +425,7 @@
     h += '<div class="row"><button class="btn icon" data-action="week-prev" aria-label="Semana anterior">‹</button><button class="btn" data-action="week-this">Esta semana</button><button class="btn icon" data-action="week-next" aria-label="Semana siguiente">›</button><span class="grow"></span>' +
       (wk && wk.docId ? '<button class="btn" data-action="week-refresh" data-monday="' + monday + '">Actualizar desde el documento</button>' : '') +
       '<button class="btn primary" data-action="go-import">Cargar semana nueva</button></div>';
+    const hasWeek = wk || Object.values(data.sessions).some(x => x.date && x.date >= monday && x.date <= L.addDays(monday, 4));
     if (wk) {
       h += '<div class="small muted">' + (wk.docUrl ? 'Del documento <a href="' + esc(wk.docUrl) + '" target="_blank" rel="noopener">' + esc(wk.title || wk.weekLabel || 'de la semana') + '</a> · ' : '') + 'cargado ' + new Date(wk.importedAt).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + '</div>';
       if (wk.recursos && wk.recursos.length) h += '<div class="row"><span class="label">Recursos de la semana</span>' + wk.recursos.map(r => '<a class="btn small" href="' + esc(r.url) + '" target="_blank" rel="noopener">' + esc(r.text) + ' ↗</a>').join('') + '</div>';
@@ -419,8 +453,44 @@
     });
     h += '</div></div>';
     const noHour = Object.values(data.sessions).filter(s => s.date && s.slot == null && s.date >= monday && s.date <= L.addDays(monday, 4));
+    if (hasWeek) h += '<div class="row" style="justify-content:flex-end"><button class="btn small danger" data-action="week-delete" data-monday="' + monday + '">Quitar esta semana de la agenda</button></div>';
     if (noHour.length) h += '<section class="card"><h2>Sin hora esta semana</h2>' + noHour.map(s => '<div class="row"><span class="chip" style="' + areaStyle(s.area) + '">' + A[s.area].short + '</span><span class="grow">' + esc(L.formatShort(s.date) + ' · ' + s.title) + '</span><button class="btn small" data-action="sess-postpone" data-sid="' + s.id + '">Mover…</button></div>').join('') + '</section>';
     return h + '</div></div>';
+  }
+
+  // ----- Por áreas -----
+  function viewAreas() {
+    const monday = ui.weekMonday || L.mondayOf(ui.date), friday = L.addDays(monday, 4);
+    const info = (data.areaInfo && data.areaInfo[monday]) || {};
+    let h = '<div class="layout"><div class="full"><header class="topbar"><div><div class="eyebrow">Por áreas</div><h1 class="h1">' + esc(L.formatWeek(monday)) + '</h1></div>' +
+      '<div class="row">' + syncChipHtml() + navTabs() + '</div></header>';
+    h += '<div class="row"><button class="btn icon" data-action="week-prev" aria-label="Semana anterior">‹</button><button class="btn" data-action="week-this">Esta semana</button><button class="btn icon" data-action="week-next" aria-label="Semana siguiente">›</button></div>';
+    h += '<div class="areas-grid">';
+    L.AREA_ORDER.forEach(ak => {
+      const a = A[ak];
+      const list = Object.values(data.sessions).filter(x => x.area === ak && x.date && x.date >= monday && x.date <= friday).sort(L.cmpPos);
+      const done = list.filter(x => x.status === 'done').length;
+      const pend = pendientes().filter(x => x.area === ak);
+      const it = info[ak] || {};
+      const pct = list.length ? Math.round(done / list.length * 100) : 0;
+      h += '<article class="area-card"><div class="area-head" style="background:' + a.tint + '">' +
+        '<h2 style="color:' + a.ink + '">' + a.name + '</h2>' +
+        '<label class="field" style="color:' + a.ink + '">Unidad o tema<input value="' + esc(it.unidad || '') + '" placeholder="Por ejemplo: U4 · Las fracciones" data-change="area-unidad" data-area="' + ak + '" data-monday="' + monday + '"></label>' +
+        '<div class="row" style="flex-wrap:nowrap"><div class="bar"><div style="width:' + pct + '%;background:' + a.ink + '"></div></div><span class="small" style="font-weight:700;color:var(--nav-ink);white-space:nowrap">' + done + ' de ' + list.length + ' hechas</span></div></div>';
+      h += '<div class="area-list">';
+      if (!list.length) h += '<div class="empty" style="padding:10px 0">Nada planificado esta semana.</div>';
+      list.forEach(x => {
+        const nT = x.tasks.length, nD = x.tasks.filter(t => t.done).length;
+        h += '<div class="area-item"><button class="area-day" data-action="cell-open" data-date="' + x.date + '" data-slot="' + (x.slot == null ? '' : x.slot) + '" data-sid="' + x.id + '">' + esc(L.formatShort(x.date)) + '<br><span>' + (x.slot != null ? slotTime(x.slot) : '—') + '</span></button>' +
+          '<div class="grow"><button class="area-title' + (x.status === 'done' ? ' done' : '') + '" data-action="cell-open" data-date="' + x.date + '" data-slot="' + (x.slot == null ? '' : x.slot) + '" data-sid="' + x.id + '">' + esc(x.title) + '</button>' +
+          (nT ? '<div class="small muted">' + nD + '/' + nT + ' tareas' + (x.adapt ? ' · con adaptación' : '') + '</div>' : (x.adapt ? '<div class="small muted">Con adaptación</div>' : '')) +
+          (x.links.length ? '<div class="row" style="gap:4px;margin-top:4px">' + x.links.map(l => '<a class="area-link" style="background:' + a.tint + ';color:' + a.ink + '" href="' + esc(l.url) + '" target="_blank" rel="noopener">' + esc(l.text) + ' ↗</a>').join('') + '</div>' : '') +
+          '</div></div>';
+      });
+      if (pend.length) h += '<div class="area-pend"><div class="label">Pendientes</div>' + pend.map(x => '<div class="row" style="flex-wrap:nowrap"><span class="grow small">' + esc(x.title) + '</span><button class="btn small" data-action="pend-place" data-sid="' + x.id + '">Colocar</button></div>').join('') + '</div>';
+      h += '</div><div class="area-obs"><label class="field">Observaciones de ' + a.short + ' esta semana<textarea rows="3" placeholder="Qué repasar, cómo va el grupo… (sin nombres)" data-change="area-obs" data-area="' + ak + '" data-monday="' + monday + '">' + esc(it.obs || '') + '</textarea></label></div></article>';
+    });
+    return h + '</div></div></div>';
   }
 
   // ----- Más -----
@@ -495,8 +565,8 @@
   function googleCard() {
     const t = getToken();
     let h = '<section class="card"><h2>Cuenta de Google</h2>';
-    if (t) h += '<p class="small" style="margin:0">Conectado. Tus datos se guardan en tu Drive en el archivo <b>' + DATA_FILE + '</b>.' + (local.lastSync ? ' Última vez: ' + new Date(local.lastSync).toLocaleString('es-ES') + '.' : '') + '</p>';
-    else h += '<p class="small" style="margin:0">' + (local.connected ? 'La sesión de Google ha caducado (dura una hora). Tus datos están a salvo en este dispositivo; vuelve a conectar para guardarlos en Drive.' : 'Conecta tu cuenta personal de Google para leer el documento de la semana y guardar la agenda en tu Drive.') + '</p>';
+    if (t) h += '<p class="small" style="margin:0">Conectado' + (local.email ? ' como <b>' + esc(local.email) + '</b>' : '') + '. Tus datos se guardan en tu Drive en el archivo <b>' + DATA_FILE + '</b>.' + (local.lastSync ? ' Última vez: ' + new Date(local.lastSync).toLocaleString('es-ES') + '.' : '') + '</p>';
+    else h += '<p class="small" style="margin:0">' + (local.connected ? 'El permiso de Google dura una hora; la app lo renueva sola al abrirla. ' + (local.needsInteractive ? 'Esta vez Google necesita que confirmes: toca «Conectar con Google».' : 'Tus datos están a salvo en este dispositivo.') : 'Conecta tu cuenta personal de Google para leer el documento de la semana y guardar la agenda en tu Drive.') + '</p>';
     if (local.lastError) h += '<div class="small muted">Último error: ' + esc(local.lastError) + '</div>';
     h += '<div class="row">' + (t ? '<button class="btn primary" data-action="g-sync">Sincronizar ahora</button><button class="btn" data-action="g-disconnect">Desconectar</button>' : '<button class="btn primary" data-action="g-connect">Conectar con Google</button>') + '</div>';
     h += '<p class="small muted" style="margin:0">Las notas de reuniones con familias se quedan solo en este dispositivo y no se suben a Drive.</p>';
@@ -788,7 +858,7 @@
     const act = el.dataset.action, d = el.dataset;
     if (act === 'modal-back') { if (e.target === el) closeModal(); return; }
     switch (act) {
-      case 'nav': ui.view = d.view; if (d.view === 'semana') ui.weekMonday = L.mondayOf(ui.date); render(); window.scrollTo(0, 0); break;
+      case 'nav': ui.view = d.view; if (d.view === 'semana' || d.view === 'areas') ui.weekMonday = ui.weekMonday || L.mondayOf(ui.date); render(); window.scrollTo(0, 0); break;
       case 'day-prev': stepDay(-1); break;
       case 'day-next': stepDay(1); break;
       case 'day-today': ui.date = defaultDate(); ui.expanded = null; render(); break;
@@ -821,12 +891,17 @@
       case 'week-next': ui.weekMonday = L.addDays(ui.weekMonday || L.mondayOf(ui.date), 7); render(); break;
       case 'week-this': ui.weekMonday = L.mondayOf(L.todayISO()); render(); break;
       case 'week-refresh': refreshWeek(d.monday); break;
-      case 'cell-open': ui.view = 'hoy'; ui.date = d.date; ui.expanded = { date: d.date, key: d.slot }; render(); window.scrollTo(0, 0); break;
+      case 'cell-open': ui.view = 'hoy'; ui.date = d.date; ui.expanded = { date: d.date, key: d.slot === '' || d.slot == null ? 'n:' + d.sid : d.slot }; render(); window.scrollTo(0, 0); break;
+      case 'week-delete': {
+        const mon = d.monday;
+        if (!confirm('¿Quitar de la agenda la ' + L.formatWeek(mon).toLowerCase() + '?\n\nSe borran sus sesiones y las notas que venían del documento. El documento compartido no se toca, y tus eventos y tareas se mantienen. Podrás volver a cargarla cuando quieras.')) break;
+        const r = L.removeWeek(data, mon); commit(); toast('Semana quitada (' + r.removed + ' sesiones)'); break;
+      }
       case 'import-read': readImport(); break;
       case 'import-mode': ui.imp.mode = d.mode; buildPreview(); render(); break;
       case 'import-commit': commitImport(); break;
       case 'import-cancel': ui.imp = null; render(); break;
-      case 'g-connect': signIn(); break;
+      case 'g-connect': local.needsInteractive = false; saveLocal(); signIn(false); break;
       case 'g-sync': sync(true); break;
       case 'g-disconnect': disconnect(); break;
       case 'hz-save': saveHorario(); break;
@@ -850,6 +925,13 @@
       case 'task': { const s = data.sessions[d.sid]; const t = s && s.tasks.find(x => x.id === d.tid); if (t) { t.done = el.checked; if (s.tasks.length && s.tasks.every(x => x.done)) s.status = 'done'; else if (s.status === 'done' && !el.checked) s.status = 'pending'; commit(); } break; }
       case 'tarea': { const t = data.tareas.find(x => x.id === d.id); if (t) { t.done = el.checked; t.doneAt = el.checked ? Date.now() : null; commit(); } break; }
       case 'day-pick': if (el.value) { ui.date = el.value; ui.expanded = null; render(); } break;
+      case 'area-unidad': case 'area-obs': {
+        data.areaInfo = data.areaInfo || {};
+        const wk = data.areaInfo[d.monday] = data.areaInfo[d.monday] || {};
+        const it = wk[d.area] = wk[d.area] || {};
+        it[k === 'area-unidad' ? 'unidad' : 'obs'] = el.value.trim();
+        commit(); toast('Guardado'); break;
+      }
       case 'import-week': if (el.value) { ui.imp.weekStart = L.mondayOf(el.value); buildPreview(); render(); } break;
       case 'import-pend': ui.imp.pendFirst = el.checked; buildPreview(); render(); break;
       case 'pp-opt': ui.modal.opt = el.value; if (el.value === 'choose' && !ui.modal.date) ui.modal.date = defaultDate(); postponeModal(); break;
@@ -878,14 +960,17 @@
     }
   }, 30000);
 
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && getToken()) sync(false); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (getToken()) sync(false); else trySilentReconnect();
+  });
   window.addEventListener('online', () => { if (getToken()) sync(false); renderSyncChip(); });
   window.addEventListener('storage', ev => { if (ev.key === KEY_DATA) { data = loadData(); render(); } });
 
   // ---------- Arranque ----------
   handleRedirect();
   render();
-  if (getToken()) sync(false);
+  if (getToken()) sync(false); else trySilentReconnect();
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }

@@ -366,7 +366,8 @@
       sessions: {},   // id -> sesión
       notes: {},      // fecha -> [{ id, segs, source }]
       tareas: [],     // { id, text, area, done, createdAt }
-      eventos: []     // { id, date, time, title, place, type }
+      eventos: [],    // { id, date, time, title, place, type }
+      areaInfo: {}    // lunes -> { MAT: { unidad, obs }, … }
     };
   }
 
@@ -548,13 +549,36 @@
     return pos;
   }
 
+  // Quita una semana: sus sesiones, las pendientes que salieron de su documento y las notas del documento.
+  // No toca eventos, tareas ni notas escritas a mano.
+  function removeWeek(state, monday) {
+    monday = mondayOf(monday);
+    const friday = addDays(monday, 4);
+    let removed = 0;
+    Object.values(state.sessions).forEach(x => {
+      const inWeek = x.date && x.date >= monday && x.date <= friday;
+      const pendFromDoc = !x.date && x.source === 'doc' && x.weekStart === monday;
+      if (inWeek || pendFromDoc) { delete state.sessions[x.id]; removed++; }
+    });
+    for (let k = 0; k < 5; k++) {
+      const d = addDays(monday, k);
+      if (state.notes[d]) {
+        state.notes[d] = state.notes[d].filter(n => n.source !== 'doc');
+        if (!state.notes[d].length) delete state.notes[d];
+      }
+    }
+    delete state.weeks[monday];
+    if (state.areaInfo) delete state.areaInfo[monday];
+    return { removed };
+  }
+
   const api = {
     AREAS, AREA_ORDER, DEFAULT_HORARIO, DAY_NAMES, DAY_SHORT, MONTHS,
     norm, labelToArea, parseISO, toISO, todayISO, addDays, weekday, mondayOf, fridayOf, formatLong, formatShort, formatWeek, cmpPos,
     isLectivo, labelsFor, areaSlotsOnDate, weekAreaSlots, nextAreaSlot, nextFreeAreaSlot, sessionsAt, isOccupied,
     uid, clone, segsText, isSafeUrl, prettyUrl, textToSegs, linkLabel, looksLikeUrl,
     parseDocument, parseWeekLabel, blockToContent, contentHash, emptyState, importWeek,
-    carryRemaining, shiftArea, moveTo, placePendiente
+    carryRemaining, shiftArea, moveTo, placePendiente, removeWeek
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.AgendaLogic = api;

@@ -1,5 +1,5 @@
 /* Service worker: la app funciona sin conexión. Google (Drive/Docs/inicio de sesión) siempre va por la red. */
-const CACHE = 'agenda-docente-v1.1.0';
+const CACHE = 'agenda-docente-v2.0.0';
 const ASSETS = ['./', './index.html', './styles.css', './logic.js', './app.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 
